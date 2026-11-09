@@ -5,6 +5,8 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Rect
@@ -13,6 +15,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -111,6 +115,11 @@ class MainActivity : ComponentActivity() {
     /** A photo just taken, with its fingerprint, waiting to be recorded or compared. */
     private class Shot(val photo: Bitmap, val feat: Feat)
 
+    // Photos picked from the gallery go through the same comparison as camera shots.
+    private val importLauncher = registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        if (uris.isNotEmpty()) importPhotos(uris)
+    }
+
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera() else {
             showStatus("warn", "沒有相機權限", "請到手機設定允許相機。", emptyList(), emptyList())
@@ -205,9 +214,13 @@ class MainActivity : ComponentActivity() {
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         tvCount = TextView(this).apply { textSize = 16f; setTextColor(cInk); typeface = Typeface.DEFAULT_BOLD }
         header.addView(tvCount, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val btnImport = button("匯入照片", Color.WHITE, cInk, 14f).apply { minHeight = dp(40); minimumHeight = dp(40) }
+        btnImport.setOnClickListener { if (cvReady && !busy) importLauncher.launch("image/*") }
         val btnClear = button("清除", Color.WHITE, cNo, 14f).apply { minHeight = dp(40); minimumHeight = dp(40) }
         btnClear.setOnClickListener { confirmClear() }
-        header.addView(btnClear, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(8) })
+        val hp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(8) }
+        header.addView(btnImport, hp)
+        header.addView(btnClear, LinearLayout.LayoutParams(hp))
         root.addView(header)
 
         val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -607,18 +620,105 @@ class MainActivity : ComponentActivity() {
                 val photo = Matcher.shrink(crop)
                 val f = Matcher.extract(photo)
                 shot = Shot(photo, f)
-                if (f.n >= Decide.MIN_FEATURES) {
-                    for (rec in shotRecs) {
-                        val rf = store.feat(rec.id) ?: continue
-                        scores[rec.id] = Matcher.score(f, rf)
-                    }
-                }
+                scores.putAll(compare(f, shotRecs))
             }
         } catch (e: Exception) {
             shot = null
         }
         val ms = SystemClock.elapsedRealtime() - started
         runOnUiThread { onShot(shot, scores, ms) }
+    }
+
+    /** Match scores of a fingerprint against each of [recs]; nothing when the photo has too little detail. Worker thread. */
+    private fun compare(f: Feat, recs: List<Rec>): Map<String, Int> {
+        val scores = HashMap<String, Int>()
+        if (f.n < Decide.MIN_FEATURES) return scores
+        for (rec in recs) {
+            val rf = store.feat(rec.id) ?: continue
+            scores[rec.id] = Matcher.score(f, rf)
+        }
+        return scores
+    }
+
+    // ---------- import ----------
+    /** A gallery photo, upright and no bigger than needed, or null if it cannot be read. Worker thread. */
+    private fun loadPhoto(uri: Uri): Bitmap? = try {
+        decode(uri)?.let { if (it.config != Bitmap.Config.ARGB_8888) it.copy(Bitmap.Config.ARGB_8888, false) else it }
+    } catch (e: Exception) { null }
+
+    private fun decode(uri: Uri): Bitmap? =
+        if (Build.VERSION.SDK_INT >= 28) {
+            // ImageDecoder applies the photo's EXIF rotation.
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { dec, info, _ ->
+                dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val s = max(info.size.width, info.size.height) / 1280f
+                if (s > 1f) dec.setTargetSize((info.size.width / s).toInt(), (info.size.height / s).toInt())
+            }
+        } else {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1280) sample *= 2
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample }) }
+        }
+
+    /**
+     * One photo is handled exactly like a camera shot, with the same questions.
+     * Several photos (round 1 only) are recorded in one go: any that looks like a scooter already
+     * recorded, or like another photo in the same batch, is skipped so each scooter stays one record.
+     */
+    private fun importPhotos(uris: List<Uri>) {
+        if (busy) return
+        if (store.date != todayStr()) { store.reset(todayStr()); thumbs.evictAll(); refreshList() }
+        busy = true
+        shotMode = mode
+        val recs = store.records.toList()
+        btnShoot.isEnabled = false
+        btnShoot.text = "匯入中…"
+        val batch = mode == "mark" && uris.size > 1
+        if (mode == "check" && uris.size > 1) Toast.makeText(this, "巡查一次查一台，只用第一張照片", Toast.LENGTH_SHORT).show()
+        executor.execute {
+            val started = SystemClock.elapsedRealtime()
+            if (!batch) {
+                val shot = try {
+                    loadPhoto(uris[0])?.let { b -> Matcher.shrink(b).let { Shot(it, Matcher.extract(it)) } }
+                } catch (e: Exception) { null }
+                val scores = shot?.let { compare(it.feat, recs) } ?: emptyMap()
+                val ms = SystemClock.elapsedRealtime() - started
+                runOnUiThread { onShot(shot, scores, ms) }
+                return@execute
+            }
+            val fresh = ArrayList<Shot>()
+            var dup = 0
+            var unclear = 0
+            var failed = 0
+            for (uri in uris) {
+                val shot = try {
+                    loadPhoto(uri)?.let { b -> Matcher.shrink(b).let { Shot(it, Matcher.extract(it)) } }
+                } catch (e: Exception) { null }
+                if (shot == null) { failed++; continue }
+                if (shot.feat.n < Decide.MIN_FEATURES) { unclear++; continue }
+                val scores = HashMap(compare(shot.feat, recs))
+                fresh.forEachIndexed { i, other -> scores["new$i"] = Matcher.score(shot.feat, other.feat) }
+                if (Decide.decide(scores) == Decide.Verdict.None) fresh.add(shot) else dup++
+            }
+            runOnUiThread { onImported(fresh, dup, unclear, failed) }
+        }
+    }
+
+    private fun onImported(fresh: List<Shot>, dup: Int, unclear: Int, failed: Int) {
+        shotDone()
+        // Recorded in the order picked, so the numbering follows the photos.
+        val added = fresh.map { store.add(it.photo, it.feat) }
+        refreshList()
+        val parts = ArrayList<String>()
+        if (dup > 0) parts.add("$dup 張和已記錄的很像，略過")
+        if (unclear > 0) parts.add("$unclear 張看不清楚")
+        if (failed > 0) parts.add("$failed 張無法讀取")
+        val detail = (if (parts.isEmpty()) "" else parts.joinToString("，") + "。") +
+            (if (dup > 0) "若其實是不同台，請單張匯入確認。" else "")
+        showStatus(if (added.isEmpty()) "warn" else "ok", "匯入新增 " + added.size + " 台", detail,
+            added.take(4).map { theirs(it) }, emptyList())
     }
 
     /** The guide frame mapped into the (unrotated) camera bitmap. */
