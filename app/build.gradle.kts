@@ -24,6 +24,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    androidResources {
+        noCompress += "onnx"
+    }
     kotlinOptions {
         jvmTarget = "17"
     }
@@ -41,6 +44,9 @@ dependencies {
 
     // Bundled Latin text recognition model: works offline.
     implementation("com.google.mlkit:text-recognition:16.0.1")
+
+    // Runs our own plate reader model (assets/plate_reader.onnx).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 
     testImplementation("junit:junit:4.13.2")
 }

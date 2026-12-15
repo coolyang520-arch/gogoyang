@@ -121,6 +121,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnTorch: Button
 
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    // Own plate reader trained on the ticket photos; ML Kit is kept to find where the plate is
+    // and as a fallback when the reader is unsure.
+    private var reader: PlateReader? = null
+    @Volatile private var engine = ""
     private val executor = Executors.newSingleThreadExecutor()
     private var tone: ToneGenerator? = null
 
@@ -135,6 +139,7 @@ class MainActivity : ComponentActivity() {
         store = Store(this)
         store.load(todayStr())
         learn = Learn(this)
+        reader = try { PlateReader(this) } catch (e: Exception) { null }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildUi())
         refreshList()
@@ -158,6 +163,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         recognizer.close()
+        executor.execute { reader?.close() }
         executor.shutdown()
         tone?.release()
     }
@@ -628,9 +634,39 @@ class MainActivity : ComponentActivity() {
             busy = false
             return
         }
-        recognizer.process(InputImage.fromBitmap(bmp, rot))
-            .addOnSuccessListener { res -> onFrame(PlateLogic.extract(res.text), started) }
-            .addOnCompleteListener { busy = false }
+        // Turn the crop the right way up so the text boxes and the crop share one coordinate system.
+        val up = if (rot == 0) bmp else try {
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(rot.toFloat()) }, true)
+        } catch (e: Exception) { busy = false; return }
+        recognizer.process(InputImage.fromBitmap(up, 0))
+            .addOnSuccessListener(executor) { res ->
+                val p = readPlate(up, res)
+                runOnUiThread { onFrame(p, started) }
+            }
+            .addOnCompleteListener(executor) { busy = false }
+    }
+
+    /**
+     * ML Kit finds the text; the largest text lines are cut out and read by our own model.
+     * If our model gives no plate-shaped answer, fall back to ML Kit's own reading.
+     */
+    private fun readPlate(up: Bitmap, res: com.google.mlkit.vision.text.Text): String? {
+        val r = reader
+        if (r != null) {
+            val lines = res.textBlocks.flatMap { it.lines }
+                .filter { it.boundingBox != null && PlateLogic.normalize(it.text).length >= 4 }
+                .sortedByDescending { it.boundingBox!!.height() }
+                .take(2)
+            var best: PlateReader.Result? = null
+            for (ln in lines) {
+                val got = try { r.read(up, ln.boundingBox!!) } catch (e: Exception) { null } ?: continue
+                if (best == null || got.conf > best.conf) best = got
+            }
+            if (best != null && best.conf >= 0.5f) { engine = "自訓模型"; return best.plate }
+        }
+        val mk = PlateLogic.extract(res.text)
+        if (mk != null) engine = "ML Kit"
+        return mk
     }
 
     /** The guide frame mapped into the (unrotated) camera bitmap. */
@@ -682,6 +718,7 @@ class MainActivity : ComponentActivity() {
 
     private fun updateSpeed() {
         val sb = StringBuilder("每張 ").append(avgMs.toInt()).append(" 毫秒")
+        if (engine.isNotEmpty()) sb.append(" · ").append(engine)
         if (lastDecideMs > 0) sb.append(" · 判定 ").append(String.format(Locale.US, "%.2f", lastDecideMs / 1000f)).append(" 秒")
         tvSpeed.text = sb.toString()
     }
