@@ -17,7 +17,21 @@ android {
         versionName = "1.0"
     }
 
+    // One fixed signing key kept in the repo, so every new APK installs over the old one.
+    // (Without it each GitHub build signed with a new random key and Android refused the update.)
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }
