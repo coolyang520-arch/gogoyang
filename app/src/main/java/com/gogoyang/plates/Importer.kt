@@ -28,7 +28,8 @@ object Importer {
     private val barPlateRe = Regex("\\b([A-Z0-9]{2,4})\\s*-\\s*([A-Z0-9]{2,4})\\b")
     private val dateRe = Regex("(20\\d{2})\\s*/\\s*(\\d{1,2})\\s*/\\s*(\\d{1,2})")
     private val timeRe = Regex("\\b(\\d{1,2})\\s*:\\s*(\\d{2})(?:\\s*:\\s*(\\d{2}))?\\b")
-    private val ticketNoRe = Regex("[A-Z0-9]{4}\\d{4}[A-Z]?(\\d{6})")
+    // Ticket number: unit (2 letters + 2 digits), officer (4 digits), optional type letter, HHMMSS
+    private val ticketNoRe = Regex("[A-Z]{2}\\d{2}\\d{4}[A-Z]?(\\d{6})")
 
     /** Plate, date (yyyy-MM-dd) and time from the text the recogniser read in the info bar. */
     fun fromBar(text: String): Ticket? {
@@ -37,7 +38,7 @@ object Importer {
         val plate = fixPlate(pm.groupValues[1], pm.groupValues[2]) ?: return null
         val d = dateRe.find(t)?.let { "%s-%02d-%02d".format(it.groupValues[1], it.groupValues[2].toInt(), it.groupValues[3].toInt()) }
         // Prefer the seconds-exact time inside the ticket number; else the HH:MM shown in the bar.
-        val fromNo = ticketNoRe.find(t.replace(" ", ""))?.groupValues?.get(1)?.takeIf { validTime(it) }
+        val fromNo = ticketNoRe.findAll(t.replace(" ", "")).map { it.groupValues[1] }.firstOrNull { validTime(it) }
         val tm = fromNo ?: timeRe.find(t)?.let {
             "%02d%s%s".format(it.groupValues[1].toInt(), it.groupValues[2], it.groupValues[3].ifEmpty { "00" })
         }?.takeIf { validTime(it) }
