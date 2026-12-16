@@ -128,6 +128,12 @@ class MainActivity : ComponentActivity() {
     private val executor = Executors.newSingleThreadExecutor()
     private var tone: ToneGenerator? = null
 
+    // Import first-round ticket photos (a zip, or several photos) from the handheld unit.
+    private val importLauncher = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) importPhotos(uris)
+    }
+    private val importExecutor = Executors.newSingleThreadExecutor()
+
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startCamera() else {
             showStatus("warn", "沒有相機權限", "", "請到手機設定允許相機，或直接輸入車牌。", emptyList(), false)
@@ -165,6 +171,7 @@ class MainActivity : ComponentActivity() {
         recognizer.close()
         executor.execute { reader?.close() }
         executor.shutdown()
+        importExecutor.shutdown()
         tone?.release()
     }
 
@@ -210,12 +217,17 @@ class MainActivity : ComponentActivity() {
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         tvCount = TextView(this).apply { textSize = 16f; setTextColor(cInk); typeface = Typeface.DEFAULT_BOLD }
         header.addView(tvCount, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val btnImport = button("匯入", Color.WHITE, cAccent, 14f).apply { minHeight = dp(40); minimumHeight = dp(40) }
+        btnImport.setOnClickListener {
+            importLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "image/*"))
+        }
         val btnExport = button("匯出", Color.WHITE, cInk, 14f).apply { minHeight = dp(40); minimumHeight = dp(40) }
         btnExport.setOnClickListener { exportList() }
         val btnClear = button("清除", Color.WHITE, cNo, 14f).apply { minHeight = dp(40); minimumHeight = dp(40) }
         btnClear.setOnClickListener { confirmClear() }
         val hp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { leftMargin = dp(8) }
-        header.addView(btnExport, hp)
+        header.addView(btnImport, LinearLayout.LayoutParams(hp))
+        header.addView(btnExport, LinearLayout.LayoutParams(hp))
         header.addView(btnClear, LinearLayout.LayoutParams(hp))
         root.addView(header)
 
@@ -814,6 +826,116 @@ class MainActivity : ComponentActivity() {
             putExtra(Intent.EXTRA_TEXT, sb.toString())
         }
         startActivity(Intent.createChooser(i, "匯出今日清單"))
+    }
+
+    /**
+     * Reads every photo in the chosen zip files / photos. The plate and time come from the file name
+     * (QB098054090105PMDA-3863_1.jpg); when the name has another shape, the info bar printed at the
+     * bottom of the photo is read instead. Photos of the same car count once.
+     */
+    private fun importPhotos(uris: List<android.net.Uri>) {
+        val dlg = AlertDialog.Builder(this).setTitle("匯入首圈照片").setMessage("讀取中…").setCancelable(false).show()
+        importExecutor.execute {
+            val found = LinkedHashMap<String, String?>()  // plate -> HHMMSS
+            var photos = 0
+            var failed = 0
+            var barDate: String? = null
+            var dateTries = 0
+            var lastUi = 0L
+            fun handle(name: String, bytes: () -> ByteArray) {
+                val low = name.lowercase()
+                if (!(low.endsWith(".jpg") || low.endsWith(".jpeg") || low.endsWith(".png"))) return
+                photos++
+                var tk = Importer.fromName(name)
+                if (tk == null || (barDate == null && dateTries < 3)) {
+                    // Read the info bar: needed when the name doesn't say, and once to learn the photos' date.
+                    dateTries++
+                    val bar = try { readBar(bytes()) } catch (e: Exception) { null }
+                    if (bar?.date != null && barDate == null) barDate = bar.date
+                    if (tk == null) tk = bar
+                }
+                if (tk == null) { failed++; return }
+                if (!found.containsKey(tk.plate) || found[tk.plate] == null) found[tk.plate] = tk.hhmmss
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastUi > 300) {
+                    lastUi = now
+                    val msg = "已讀 $photos 張照片，找到 ${found.size} 台"
+                    runOnUiThread { dlg.setMessage(msg) }
+                }
+            }
+            for (uri in uris) {
+                try {
+                    val type = contentResolver.getType(uri) ?: ""
+                    val name = uri.lastPathSegment ?: ""
+                    if (type.startsWith("image/")) {
+                        handle(displayName(uri) ?: name) { contentResolver.openInputStream(uri)!!.use { it.readBytes() } }
+                    } else {
+                        contentResolver.openInputStream(uri)?.use { ins ->
+                            val zin = java.util.zip.ZipInputStream(java.io.BufferedInputStream(ins), java.nio.charset.Charset.forName("Big5"))  // Windows zips name files in Big5
+                            while (true) {
+                                val e = zin.nextEntry ?: break
+                                if (!e.isDirectory) {
+                                    var cached: ByteArray? = null
+                                    handle(e.name) { cached ?: zin.readBytes().also { cached = it } }
+                                }
+                                zin.closeEntry()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    failed++
+                }
+            }
+            runOnUiThread {
+                dlg.dismiss()
+                finishImport(found, photos, failed, barDate)
+            }
+        }
+    }
+
+    private fun displayName(uri: android.net.Uri): String? = try {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    } catch (e: Exception) { null }
+
+    /** Text recognition on the bottom info bar of a ticket photo. Runs on the import thread. */
+    private fun readBar(bytes: ByteArray): Importer.Ticket? {
+        val full = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val top = (full.height * 0.86f).toInt()
+        val bar = Bitmap.createBitmap(full, 0, top, full.width, full.height - top)
+        val res = com.google.android.gms.tasks.Tasks.await(recognizer.process(InputImage.fromBitmap(bar, 0)))
+        return Importer.fromBar(res.text)
+    }
+
+    private fun finishImport(found: Map<String, String?>, photos: Int, failed: Int, barDate: String?) {
+        if (found.isEmpty()) {
+            AlertDialog.Builder(this).setTitle("沒有匯入")
+                .setMessage("讀了 $photos 張照片，沒有找到車牌。請確認選的是手持機的開單照片或它的壓縮檔。")
+                .setPositiveButton("好", null).show()
+            return
+        }
+        if (store.date != todayStr()) { store.reset(todayStr()); refreshList() }
+        val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(todayStr())!!.time
+        fun timeOf(hms: String?): Long = if (hms == null) System.currentTimeMillis() else
+            day + (hms.substring(0, 2).toLong() * 3600 + hms.substring(2, 4).toLong() * 60 + hms.substring(4, 6).toLong()) * 1000
+        val doIt = {
+            val already = found.keys.count { store.find(it) != null }
+            val added = store.addAll(found.map { (p, hms) -> p to timeOf(hms) })
+            refreshList()
+            val sb = StringBuilder("新增 $added 台")
+            if (already > 0) sb.append("，").append(already).append(" 台本來就在清單上")
+            sb.append("。\n共讀 ").append(photos).append(" 張照片")
+            if (failed > 0) sb.append("，").append(failed).append(" 張讀不出車牌")
+            AlertDialog.Builder(this).setTitle("匯入完成").setMessage(sb.toString()).setPositiveButton("好", null).show()
+            showStatus("ok", "已匯入", "", "新增 $added 台，今天共 ${store.records.size} 台", emptyList(), false, false)
+        }
+        if (barDate != null && barDate != todayStr()) {
+            AlertDialog.Builder(this).setTitle("照片不是今天的")
+                .setMessage("這批照片的日期是 $barDate，今天是 ${todayStr()}。仍要匯入到今天的清單嗎？")
+                .setPositiveButton("仍要匯入") { _, _ -> doIt() }
+                .setNegativeButton("取消", null).show()
+        } else doIt()
     }
 
     private fun confirmClear() {

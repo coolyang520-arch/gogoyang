@@ -8,6 +8,8 @@ android {
     compileSdk = 34
 
     defaultConfig {
+        // Phones only: keeps the APK small (the model runtime ships native code per CPU type).
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         applicationId = "com.gogoyang.plates"
         minSdk = 26
         targetSdk = 34

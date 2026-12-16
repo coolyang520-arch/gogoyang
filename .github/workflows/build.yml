@@ -48,6 +48,7 @@ jobs:
           git config user.email actions@github.com
           git checkout --orphan build-logs
           git rm -rf . > /dev/null 2>&1 || true
+          git clean -fdxq   # drop build outputs (the APK is over GitHub's file size limit)
           cp /tmp/logs/* . 2>/dev/null || echo "no logs" > note.txt
           for f in build.log test.log; do [ -f $f ] && tail -n 400 $f > $f.tmp && mv $f.tmp $f; done
           git add -A

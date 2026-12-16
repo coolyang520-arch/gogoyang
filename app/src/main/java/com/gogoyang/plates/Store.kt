@@ -40,6 +40,19 @@ class Store(ctx: Context) {
         return r
     }
 
+    /** Add imported tickets (plate, time); plates already listed are skipped. Returns how many were added. */
+    fun addAll(items: List<Pair<String, Long>>): Int {
+        var n = 0
+        for ((plate, t) in items) {
+            if (find(plate) != null) continue
+            records.add(Rec(plate, t, ""))
+            n++
+        }
+        records.sortByDescending { it.t }
+        save()
+        return n
+    }
+
     /** Change a record's plate in place. If the new plate is already recorded, the old entry is dropped. */
     fun replace(old: Rec, newPlate: String): Rec? {
         val i = records.indexOf(old)
