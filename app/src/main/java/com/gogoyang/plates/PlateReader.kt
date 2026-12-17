@@ -136,6 +136,10 @@ class PlateReader(ctx: Context) {
         val y0 = (box.top - 0.45f * h).toInt().coerceAtLeast(0)
         val y1 = (box.bottom + 0.45f * h).toInt().coerceAtMost(upright.height)
         if (x1 - x0 < 16 || y1 - y0 < 8) return null
+        return readRegion(upright, x0, y0, x1, y1)
+    }
+
+    private fun readRegion(upright: Bitmap, x0: Int, y0: Int, x1: Int, y1: Int): Result? {
         val cut = Bitmap.createBitmap(upright, x0, y0, x1 - x0, y1 - y0)
         val small = Bitmap.createScaledBitmap(cut, W, H, true)
         val px = IntArray(W * H)
@@ -158,6 +162,22 @@ class PlateReader(ctx: Context) {
                 return best
             }
         }
+    }
+
+    /**
+     * Read the plate inside a YOLO plate box. The YOLO box is the characters plus 0.5 char-height
+     * left/right and 0.4 above/below; the reader was trained on the characters plus 1.2 / 0.45,
+     * so widen it by 0.7 char-heights and 0.05 above/below.
+     */
+    fun readBox(img: Bitmap, box: android.graphics.RectF): Result? {
+        val ch = box.height() / 1.8f
+        if (ch < 5f) return null
+        val x0 = (box.left - 0.7f * ch).toInt().coerceAtLeast(0)
+        val x1 = (box.right + 0.7f * ch).toInt().coerceAtMost(img.width)
+        val y0 = (box.top - 0.05f * ch).toInt().coerceAtLeast(0)
+        val y1 = (box.bottom + 0.05f * ch).toInt().coerceAtMost(img.height)
+        if (x1 - x0 < 16 || y1 - y0 < 8) return null
+        return readRegion(img, x0, y0, x1, y1)
     }
 
     fun close() = session.close()

@@ -124,6 +124,7 @@ class MainActivity : ComponentActivity() {
     // Own plate reader trained on the ticket photos; ML Kit is kept to find where the plate is
     // and as a fallback when the reader is unsure.
     private var reader: PlateReader? = null
+    private var detector: PlateDetector? = null
     @Volatile private var engine = ""
     private val executor = Executors.newSingleThreadExecutor()
     private var tone: ToneGenerator? = null
@@ -146,6 +147,7 @@ class MainActivity : ComponentActivity() {
         store.load(todayStr())
         learn = Learn(this)
         reader = try { PlateReader(this) } catch (e: Exception) { null }
+        detector = try { PlateDetector(this) } catch (e: Exception) { null }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(buildUi())
         refreshList()
@@ -169,7 +171,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         recognizer.close()
-        executor.execute { reader?.close() }
+        executor.execute { reader?.close(); detector?.close() }
         executor.shutdown()
         importExecutor.shutdown()
         tone?.release()
@@ -290,6 +292,11 @@ class MainActivity : ComponentActivity() {
         }
         btnTorch.setOnClickListener { toggleTorch() }
         previewFrame.addView(btnTorch, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36), Gravity.BOTTOM or Gravity.END).apply { rightMargin = dp(6); bottomMargin = dp(6) })
+        // Tap the camera picture to turn the camera off / on — same as the 鏡頭 button.
+        previewFrame.setOnClickListener {
+            scanOn = !scanOn
+            updateModeUi()
+        }
         root.addView(previewFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 3.0f).apply { topMargin = dp(4) })
 
         statusBox = LinearLayout(this).apply {
@@ -392,6 +399,8 @@ class MainActivity : ComponentActivity() {
         style(btnCheck, mode == "check")
         btnScan.text = if (scanOn) "鏡頭：開" else "鏡頭：關"
         style(btnScan, scanOn)
+        if (!scanOn) tvSpeed.text = "鏡頭已關・點畫面開啟"
+        else if (tvSpeed.text.toString() == "鏡頭已關・點畫面開啟") tvSpeed.text = "車牌放進框內"
     }
 
     private fun refreshList() {
@@ -631,31 +640,63 @@ class MainActivity : ComponentActivity() {
         busy = true
         val started = SystemClock.elapsedRealtime()
         val rot = proxy.imageInfo.rotationDegrees
-        var crop: Bitmap? = null
+        var full: Bitmap? = null
+        var guideUp: Rect? = null
         try {
             val src = proxy.toBitmap()
             val r = guideRect(src, proxy, rot)
-            crop = Bitmap.createBitmap(src, r.left, r.top, r.width(), r.height())
+            // Whole frame the right way up (YOLO was trained on whole scenes), and where the guide is in it.
+            val m = Matrix().apply { postRotate(rot.toFloat()) }
+            full = if (rot == 0) src else Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+            val bounds = RectF(0f, 0f, src.width.toFloat(), src.height.toFloat()).also { m.mapRect(it) }
+            val g = RectF(r).also { m.mapRect(it) }
+            g.offset(-bounds.left, -bounds.top)
+            guideUp = Rect(g.left.toInt(), g.top.toInt(), g.right.toInt(), g.bottom.toInt()).apply {
+                intersect(0, 0, full!!.width, full!!.height)
+            }
         } catch (e: Exception) {
-            crop = null
+            full = null
         } finally {
             proxy.close()
         }
-        val bmp = crop
-        if (bmp == null) {
+        val up = full
+        val gr = guideUp
+        if (up == null || gr == null || gr.width() < 8 || gr.height() < 8) {
             busy = false
             return
         }
-        // Turn the crop the right way up so the text boxes and the crop share one coordinate system.
-        val up = if (rot == 0) bmp else try {
-            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(rot.toFloat()) }, true)
-        } catch (e: Exception) { busy = false; return }
-        recognizer.process(InputImage.fromBitmap(up, 0))
+        // 1) YOLO finds the plate, our reader reads it.
+        val quick = try { readWithYolo(up, gr) } catch (e: Exception) { null }
+        if (quick != null) {
+            engine = "YOLO"
+            busy = false
+            runOnUiThread { onFrame(quick, started) }
+            return
+        }
+        // 2) Fallback: ML Kit on the guide area.
+        val guideBmp = try { Bitmap.createBitmap(up, gr.left, gr.top, gr.width(), gr.height()) } catch (e: Exception) { busy = false; return }
+        recognizer.process(InputImage.fromBitmap(guideBmp, 0))
             .addOnSuccessListener(executor) { res ->
-                val p = readPlate(up, res)
+                val p = readPlate(guideBmp, res)
                 runOnUiThread { onFrame(p, started) }
             }
             .addOnCompleteListener(executor) { busy = false }
+    }
+
+    /** Plates YOLO finds whose centre is inside the guide frame (a little margin allowed). */
+    private fun readWithYolo(full: Bitmap, guide: Rect): String? {
+        val det = detector ?: return null
+        val rd = reader ?: return null
+        val mx = guide.width() * 0.15f; val my = guide.height() * 0.15f
+        val boxes = det.detect(full).filter {
+            it.cx >= guide.left - mx && it.cx <= guide.right + mx && it.cy >= guide.top - my && it.cy <= guide.bottom + my
+        }.take(2)
+        var best: PlateReader.Result? = null
+        for (b in boxes) {
+            val got = rd.readBox(full, RectF(b.x0, b.y0, b.x1, b.y1)) ?: continue
+            if (best == null || got.conf > best.conf) best = got
+        }
+        return if (best != null && best.conf >= 0.5f) best.plate else null
     }
 
     /**
