@@ -30,6 +30,14 @@ class PlateLogicTest {
     @Test fun formatsPlate() {
         assertEquals("ABC-1234", PlateLogic.format("ABC1234"))
         assertEquals("123-ABC", PlateLogic.format("123ABC"))
+        // hyphen positions seen on the officer's phone (Dec 23): all 6-character motorcycle plates are 3-3
+        assertEquals("LL9-027", PlateLogic.format("LL9027"))
+        assertEquals("N2U-585", PlateLogic.format("N2U585"))
+        assertEquals("F5G-556", PlateLogic.format("F5G556"))
+        assertEquals("FB5-590", PlateLogic.format("FB5590"))
+        assertEquals("1AB-234", PlateLogic.format("1AB234"))
+        assertEquals("ABC-123", PlateLogic.format("ABC123"))
+        assertEquals("0973-BA", PlateLogic.format("0973BA"))
     }
 
     @Test fun nearMatching() {

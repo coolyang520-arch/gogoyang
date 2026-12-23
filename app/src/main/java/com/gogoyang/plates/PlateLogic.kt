@@ -12,7 +12,18 @@ object PlateLogic {
     fun normalize(s: String): String =
         Normalizer.normalize(s, Normalizer.Form.NFKC).uppercase().filter { it in 'A'..'Z' || it in '0'..'9' }
 
+    /**
+     * Put the hyphen where Taiwan plates have it.
+     * 7 characters: ABC-1234. 6 characters: always 3-3 for motorcycles
+     * (123-ABC, ABC-123, A1B-234, AB1-234, 1AB-234, A12-345); 6,660 ticket photos had no AB-1234.
+     * The only 6-character 4-2 form is the old car plate 1234-AB.
+     */
     fun format(p: String): String {
+        if (p.length == 7 && p.all { it in 'A'..'Z' || it in '0'..'9' }) return p.substring(0, 3) + "-" + p.substring(3)
+        if (p.length == 6 && p.all { it in 'A'..'Z' || it in '0'..'9' }) {
+            if (p.take(4).all { it.isDigit() } && p.drop(4).all { it.isLetter() }) return p.substring(0, 4) + "-" + p.substring(4)
+            return p.substring(0, 3) + "-" + p.substring(3)
+        }
         val m = Regex("^([A-Z]+)([0-9]+)$").find(p) ?: Regex("^([0-9]+)([A-Z]+)$").find(p)
         return if (m != null) m.groupValues[1] + "-" + m.groupValues[2] else p
     }
